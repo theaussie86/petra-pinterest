@@ -2,7 +2,7 @@
 
 Fix issue {{TASK_ID}}: {{ISSUE_TITLE}}
 
-Pull in the issue using `gh issue view <ID>`. If it has a parent PRD, pull that in too.
+Issues live in Linear. Pull in the issue using `node .sandcastle/linear.mjs view {{TASK_ID}}`. If it has a `parent`, pull that in too with the same command.
 
 Only work on the issue specified.
 
@@ -51,7 +51,7 @@ Keep it concise.
 
 # THE ISSUE
 
-If the task is not complete, leave a comment on the issue with what was done.
+If the task is not complete, leave a comment on the issue with what was done: `node .sandcastle/linear.mjs comment {{TASK_ID}} "..."`.
 
 Do not close the issue - this will be done later.
 
