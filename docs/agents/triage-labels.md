@@ -12,4 +12,8 @@ The skills speak in terms of five canonical triage roles. This file maps those r
 
 When a skill mentions a role (e.g. "apply the AFK-ready triage label"), use the corresponding label string from this table.
 
+The two category roles map to Linear's own labels: `bug` is `Bug`, `enhancement` is `Feature`.
+
+`wontfix` also sets the status to `Canceled`. The other roles leave the status alone.
+
 Edit the right-hand column to match whatever vocabulary you actually use.

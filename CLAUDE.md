@@ -116,7 +116,7 @@ Configured in `.mcp.json`: Airtable (for data migration reference) and shadcn (f
 
 ### Issue tracker
 
-Issues and specs live in GitHub Issues (theaussie86/petra-pinterest), via `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues and specs live in Linear (project `Pinfinity`, team key `WEI`, via the Linear MCP), not in GitHub Issues. Code and PRs stay on GitHub (theaussie86/petra-pinterest). See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
