@@ -1,6 +1,6 @@
 // Smoke test — runs ONLY the planner phase. No implement, no commits, no merge.
 // Validates: docker sandbox boots, CLAUDE_CODE_OAUTH_TOKEN auth works,
-// gh issue read works, structured <plan> output parses.
+// reading issues from Linear works, structured <plan> output parses.
 //   npx tsx .sandcastle/smoke-test.ts
 
 import * as sandcastle from "@ai-hero/sandcastle";

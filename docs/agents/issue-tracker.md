@@ -16,12 +16,17 @@ Code, branches and pull requests stay on GitHub (`theaussie86/petra-pinterest`, 
 - **Edit a description**: `save_issue` with `id` and `patch`, so the rest stays untouched.
 - **Close**: `save_comment` with the reason, then `save_issue` with `state: "Done"`, or `state: "Canceled"` for `wontfix`.
 
+## Sandcastle
+
+The Sandcastle loop (`npm run sandcastle`) works on open issues of the project with the label `sandcastle`. It closes them after the local merge.
+
+Inside the sandbox there is no Linear MCP. Use `node .sandcastle/linear.mjs` there (`list`, `view`, `comment`, `close`) instead of asking the user to connect Linear.
+
 ## Pull requests and references
 
 - Link a PR to its issue with `Fixes WEI-42` in the PR body.
 - `WEI-42` is a Linear issue. A bare `#42` is a GitHub number: a PR, or an issue from before the move on 2026-12-06.
 - Issues open at the move were copied to Linear, each with a link attachment `GitHub #<number>`. To find one from its old number, get the title with `gh issue view <number>` and search it with `list_issues` (`query`). Issues closed before the move exist only on GitHub.
-- Sandcastle (`.sandcastle/`) still reads and closes GitHub issues labelled `sandcastle`. It does not see Linear issues yet.
 
 ## Pull requests as a triage surface
 
