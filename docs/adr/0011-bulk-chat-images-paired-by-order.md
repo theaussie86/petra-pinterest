@@ -22,6 +22,8 @@ Bulk tools default to dry-run. This one does not: the download links are short-l
 - 10 images per call, because the host may time out. Can go up later.
 - 3 images at a time. A burst of 10 parallel uploads drained the DB pool on 2026-11-16 (WEI-69).
 
+- 20 seconds per image download. A hanging download becomes an error for that image instead of blocking the call.
+
 ## Considered options
 
 - **`pins[].image_file` (rejected).** Nested file params are not documented.

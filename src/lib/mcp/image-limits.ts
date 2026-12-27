@@ -3,7 +3,7 @@ import { SUPPORTED_IMAGE_TYPES } from '@/lib/api/pins'
 /** Roughly 20 MB — the upper bound on an image the pin tools accept. */
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
-/** Images per `create_pins_from_chat_images` call. Below the requested 20 because of possible host timeouts. */
+/** Images per `create_pins_from_chat_images` call. Kept low because the host may time out (ADR-0011). */
 export const MAX_BULK_IMAGES = 10
 
 /**

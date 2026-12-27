@@ -237,7 +237,7 @@ async function storeLoadedImage(image: LoadedImage, ctx: McpUserContext): Promis
   return { path, sha256: image.sha256 }
 }
 
-/** Fetch `image_url` and store it in the tenant folder; returns the storage path. */
+/** Fetch `image_url` and store it in the tenant folder; returns path and content hash. */
 async function storeImageFromUrl(
   imageUrl: string,
   ctx: McpUserContext,
@@ -434,8 +434,8 @@ const pinBaseShape = {
 type PinBaseInput = z.infer<z.ZodObject<typeof pinBaseShape>>
 
 /**
- * The shared core of every pin-creating tool: insert a pin for an image already stored in the tenant folder and attach the given
- * metadata. Complete metadata (Titel, Beschreibung, Board) makes the pin
+ * The shared core of every pin-creating tool: insert a pin for an image already
+ * stored in the tenant folder and attach the given metadata. Complete metadata (Titel, Beschreibung, Board) makes the pin
  * schedulable right away (`metadata_created`); otherwise it stays a `draft`.
  * Never triggers Gemini (ADR-0006).
  */
@@ -672,7 +672,7 @@ function createBulkPins(
  * `create_pins_from_chat_images` — create several pins from chat images in one
  * call (WEI-207, ADR-0011). Image n belongs to entry n. Same metadata and status
  * logic as `create_pin_from_chat_image`. Creates unscheduled pins only and is
- * safe to repeat, so it runs without the dry-run default of other bulk tools.
+ * safe to repeat once it has answered (two overlapping calls can create doubles), so it runs without the dry-run default of other bulk tools.
  */
 export const createPinsFromChatImagesTool = defineTool({
   name: 'create_pins_from_chat_images',

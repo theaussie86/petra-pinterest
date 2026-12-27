@@ -65,6 +65,8 @@ function fakeSupabase(
     usedImagePaths?: string[]
     /** Error the insert resolves with (e.g. a 23505 unique violation). */
     insertError?: { code?: string; message?: string }
+    /** Pin titles whose insert fails. */
+    failingTitles?: string[]
   } = {},
 ): {
   client: SupabaseClient
@@ -121,6 +123,9 @@ function fakeSupabase(
         if (state.op === 'insert') {
           if (opts.insertError) {
             return Promise.resolve({ data: null, error: opts.insertError }).then(resolve)
+          }
+          if (opts.failingTitles?.includes(state.payload.title as string)) {
+            return Promise.resolve({ data: null, error: { message: 'insert failed' } }).then(resolve)
           }
           const nth = calls.inserts.indexOf(state.payload) + 1
           data = { id: nth === 1 ? 'pin-new' : `pin-new-${nth}`, ...state.payload }
@@ -1218,6 +1223,20 @@ describe('create_pins_from_chat_images', () => {
     expect(payload.results.map((r: any) => r.result)).toEqual(['created', 'created', 'skipped'])
     expect(payload.results[2].pin.id).toBe(payload.results[0].pin.id)
     expect(calls.inserts.map((row) => row.title).sort()).toEqual(['T1', 'T2'])
+  })
+
+  it('falls back to the next equal image when the first one fails to save', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { client } = fakeSupabase({ failingTitles: ['T1'] })
+    const { fetchRemoteImage } = chatDownloads({ contents: { f1: 'same', f2: 'same', f3: 'same' } })
+    const { payload } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      batch(3),
+    )
+    expect(payload.results.map((r: any) => r.result)).toEqual(['error', 'created', 'skipped'])
+    expect(payload.results[2].pin.id).toBe(payload.results[1].pin.id)
+    consoleError.mockRestore()
   })
 
   it('creates only the missing pins when the same batch is sent again after a partial failure', async () => {

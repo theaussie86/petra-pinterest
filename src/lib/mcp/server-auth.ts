@@ -146,7 +146,7 @@ export function createSupabaseAuthenticate(
       oauthClientId,
       supabase,
       listBoards: createBoardLister(supabase),
-      fetchRemoteImage,
+      fetchRemoteImage: (url) => fetchRemoteImage(url),
       syncPublishJobs: async (pinIds) => {
         // Reconcile over the same path as the UI, but with the agent's
         // token-bound client (an MCP request carries no cookies). Best-effort:
@@ -178,13 +178,21 @@ function unverifiedTokenInfo(token: string): Record<string, unknown> {
   }
 }
 
+/** Upper bound for one image download, headers and body. */
+const IMAGE_DOWNLOAD_TIMEOUT_MS = 20_000
+
 /**
  * Production image fetch for `create_pin`: a plain HTTPS GET returning the
  * server-reported content type and the raw bytes. The tool enforces the
  * guardrails (HTTPS only, `image/*`, size cap); this just does the request.
+ * The timeout covers headers and body, so one hanging host cannot block the
+ * other images of a bulk call.
  */
-async function fetchRemoteImage(url: string): Promise<FetchedImage> {
-  const res = await fetch(url)
+export async function fetchRemoteImage(
+  url: string,
+  timeoutMs = IMAGE_DOWNLOAD_TIMEOUT_MS,
+): Promise<FetchedImage> {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) })
   if (!res.ok) {
     throw new Error(`Bild-Download fehlgeschlagen (HTTP ${res.status}).`)
   }

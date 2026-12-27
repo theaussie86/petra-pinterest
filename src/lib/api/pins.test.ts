@@ -19,6 +19,7 @@ import {
   uploadPinImageBytes,
   imageExtensionFor,
   insertAgentPin,
+  findPinByImageHash,
   updateAgentPin,
   getPinImageUrl,
   detectImageKind,
@@ -762,6 +763,33 @@ describe('insertAgentPin() — MCP provenance insert', () => {
       expect.objectContaining({ source: 'mcp', oauth_client_id: 'client-abc' }),
     )
     expect(result).toEqual(row)
+  })
+})
+
+describe('findPinByImageHash() — duplicate lookup (ADR-0011)', () => {
+  it('returns the oldest non-deleted pin of the project with this content hash', async () => {
+    const row = buildPin({ id: 'pin-old' })
+    const qb = createMockQueryBuilder({ data: [row] })
+    const from = vi.fn().mockReturnValue(qb)
+
+    const result = await findPinByImageHash('p1', 'abc', { from } as any)
+
+    expect(from).toHaveBeenCalledWith('pins')
+    expect(qb.eq).toHaveBeenCalledWith('blog_project_id', 'p1')
+    expect(qb.eq).toHaveBeenCalledWith('image_sha256', 'abc')
+    expect(qb.neq).toHaveBeenCalledWith('status', 'deleted')
+    expect(qb.order).toHaveBeenCalledWith('created_at', { ascending: true })
+    expect(qb.limit).toHaveBeenCalledWith(1)
+    expect(result).toEqual(row)
+  })
+
+  it('returns null without a match and throws on a query error', async () => {
+    const client = (result: object) =>
+      ({ from: vi.fn().mockReturnValue(createMockQueryBuilder(result)) }) as any
+    expect(await findPinByImageHash('p1', 'abc', client({ data: [] }))).toBeNull()
+    await expect(
+      findPinByImageHash('p1', 'abc', client({ data: null, error: { message: 'boom' } })),
+    ).rejects.toEqual({ message: 'boom' })
   })
 })
 

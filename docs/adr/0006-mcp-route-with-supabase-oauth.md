@@ -12,7 +12,7 @@ Pinfinity exposes an MCP server at `/mcp` (Streamable HTTP, stateless) as a TanS
 - **Proposes, never decides.** Werkstatt tools write only `draft`/`needs_revision` and never touch approved or archived pin templates. Approval stays a human action in the UI.
 - **No Gemini by default.** MCP never triggers metadata generation implicitly. A Connected Agent can write metadata itself (`set_pin_metadata`, which sets `metadata_created`) or call `generate_metadata` explicitly.
 - **Scheduling only in the future** (`scheduled_at > now + 15 min`), so the user can still correct a plan before MQ publishes it. Immediate publish is out of v1.
-- Bulk and enqueue tools default to dry-run.
+- Bulk and enqueue tools default to dry-run. Exception: `create_pins_from_chat_images` (ADR-0011).
 - MCP is open to every tenant; Werkstatt tools are listed only when `tenant_features.pin_werkstatt` is on.
 - Pins and pin templates written via MCP record `source` and the OAuth `client_id`.
 
