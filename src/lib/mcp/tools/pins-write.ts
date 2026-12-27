@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import {
   baseMimeType,
   createPinImageUploadUrl,
   detectImageType,
   downloadPinImageBytes,
+  findPinByImageHash,
   getPin,
   getPinImageInfo,
   imageBytesMatchType,
@@ -21,7 +23,7 @@ import {
 import type { Pin } from '@/types/pins'
 import type { FetchedImage, McpUserContext } from '../context'
 import { defineTool, errorResult, jsonResult, type ToolResult } from '../tool'
-import { MAX_BASE64_HINT, MAX_IMAGE_BYTES, SUPPORTED_IMAGE_LIST } from '../image-limits'
+import { MAX_BASE64_HINT, MAX_BULK_IMAGES, MAX_IMAGE_BYTES, SUPPORTED_IMAGE_LIST } from '../image-limits'
 import { pinToResult } from './pins'
 
 /**
@@ -156,9 +158,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * returning `undefined` for that probe call keeps the `default` out (pinned by
  * a test, since this leans on zod's converter).
  */
-const lenientImageFileSchema = imageFileSchema.catch((ctx): ImageFileInput => {
-  if (!ctx) return undefined as unknown as ImageFileInput
-  const value = ctx.input
+const lenientImageFileSchema = imageFileSchema.catch((ctx): ImageFileInput =>
+  ctx ? salvageImageFile(ctx.input) : (undefined as unknown as ImageFileInput),
+)
+
+/** The usable part of a malformed file value; an empty file when there is none. */
+function salvageImageFile(value: unknown): ImageFileInput {
   if (isRecord(value) && typeof value.download_url === 'string') {
     return {
       download_url: value.download_url,
@@ -168,7 +173,7 @@ const lenientImageFileSchema = imageFileSchema.catch((ctx): ImageFileInput => {
     }
   }
   return { download_url: '', file_id: '' }
-})
+}
 
 /** Supabase signed upload URLs are valid for two hours (storage-js docs). */
 const SIGNED_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000
@@ -208,11 +213,35 @@ export const requestPinUploadTool = defineTool({
   },
 })
 
+/** An image in the tenant folder: its storage path and the hash of its content. */
+interface StoredImage {
+  path: string
+  sha256: string
+}
+
+/** Validated image bytes that are not stored yet. */
+interface LoadedImage {
+  bytes: Uint8Array
+  contentType: string
+  sha256: string
+}
+
+/** Hex SHA-256 of the file content, the identity used to detect duplicates (ADR-0011). */
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+/** Upload validated image bytes to the tenant folder. */
+async function storeLoadedImage(image: LoadedImage, ctx: McpUserContext): Promise<StoredImage> {
+  const path = await uploadPinImageBytes(image.bytes, image.contentType, ctx.tenantId, ctx.supabase)
+  return { path, sha256: image.sha256 }
+}
+
 /** Fetch `image_url` and store it in the tenant folder; returns the storage path. */
 async function storeImageFromUrl(
   imageUrl: string,
   ctx: McpUserContext,
-): Promise<{ path: string } | ToolResult> {
+): Promise<StoredImage | ToolResult> {
   const url = imageUrl.trim()
   if (!/^https:\/\//i.test(url)) {
     return errorResult('image_url muss eine HTTPS-URL sein.')
@@ -243,19 +272,15 @@ async function storeImageFromUrl(
     )
   }
 
-  const path = await uploadPinImageBytes(image.bytes, contentType, ctx.tenantId, ctx.supabase)
-  return { path }
+  const bytes = new Uint8Array(image.bytes)
+  return storeLoadedImage({ bytes, contentType, sha256: sha256Hex(bytes) }, ctx)
 }
 
 /**
- * Size-check, sniff and store raw image bytes whose type comes from the content
- * alone (no trustworthy declared type). `field` names the input in errors.
+ * Size-check and sniff raw image bytes whose type comes from the content alone
+ * (no trustworthy declared type). `field` names the input in errors.
  */
-async function storeSniffedImage(
-  bytes: Uint8Array,
-  field: string,
-  ctx: McpUserContext,
-): Promise<{ path: string } | ToolResult> {
+function sniffImage(bytes: Uint8Array, field: string): LoadedImage | ToolResult {
   if (bytes.byteLength === 0) {
     return errorResult(`${field} ist leer.`)
   }
@@ -266,8 +291,7 @@ async function storeSniffedImage(
   if (!contentType) {
     return errorResult(`${field} enthält kein unterstütztes Bild. Erlaubt: ${SUPPORTED_IMAGE_LIST}.`)
   }
-  const path = await uploadPinImageBytes(bytes, contentType, ctx.tenantId, ctx.supabase)
-  return { path }
+  return { bytes, contentType, sha256: sha256Hex(bytes) }
 }
 
 /**
@@ -278,24 +302,26 @@ const CHAT_FILE_FALLBACKS =
   'Alternativen: Liegt das Bild unter einer öffentlichen HTTPS-URL, create_pin mit image_url aufrufen. Agenten mit Shell und Netz: request_pin_upload, Bild per PUT hochladen, dann create_pin mit upload_path. Sonst die Nutzerin bitten, das Bild erneut in den Chat zu laden, oder den Pin in der Pinfinity-Oberfläche anlegen. Leitfaden: get_image_upload_guide.'
 
 /**
- * Store a file ChatGPT passed via `openai/fileParams`: it hands over a short-lived
+ * Load a file ChatGPT passed via `openai/fileParams`: it hands over a short-lived
  * `download_url`, which the server fetches. The served content type is often
  * generic, so the type is sniffed from the bytes. An empty `download_url` means
- * the client sent no file object (see `lenientImageFileSchema`).
+ * the client sent no file object (see `lenientImageFileSchema`). `field` names
+ * the input in errors.
  */
-async function storeImageFromFile(
+async function loadChatImage(
   file: ImageFileInput,
+  field: string,
   ctx: McpUserContext,
-): Promise<{ path: string } | ToolResult> {
+): Promise<LoadedImage | ToolResult> {
   const url = file.download_url.trim()
   if (!url) {
     return errorResult(
-      `Der Client hat die Datei nicht übergeben: image_file muss ein Datei-Objekt mit download_url und file_id sein, das ChatGPT selbst füllt (kam z. B. nur ein Text wie "chat_upload" oder gar nichts an, unterstützt dieser Client die Dateiübergabe hier nicht). Keine URL oder ID selbst eintragen. ${CHAT_FILE_FALLBACKS}`,
+      `Der Client hat die Datei nicht übergeben: ${field} muss ein Datei-Objekt mit download_url und file_id sein, das ChatGPT selbst füllt (kam z. B. nur ein Text wie "chat_upload" oder gar nichts an, unterstützt dieser Client die Dateiübergabe hier nicht). Keine URL oder ID selbst eintragen. ${CHAT_FILE_FALLBACKS}`,
     )
   }
   if (!/^https:\/\//i.test(url)) {
     return errorResult(
-      `image_file.download_url ist keine HTTPS-URL. Das Feld füllt der Client, nicht das Modell. ${CHAT_FILE_FALLBACKS}`,
+      `${field}.download_url ist keine HTTPS-URL. Das Feld füllt der Client, nicht das Modell. ${CHAT_FILE_FALLBACKS}`,
     )
   }
   if (!ctx.fetchRemoteImage) {
@@ -313,7 +339,7 @@ async function storeImageFromFile(
       error: err instanceof Error ? err.message : 'unknown',
     })
     return errorResult(
-      `Die Datei aus image_file konnte nicht geladen werden (Download-Link evtl. abgelaufen). Einmal erneut aufrufen, damit der Client einen frischen Link setzt. ${CHAT_FILE_FALLBACKS}`,
+      `Die Datei aus ${field} konnte nicht geladen werden (Download-Link evtl. abgelaufen). Einmal erneut aufrufen, damit der Client einen frischen Link setzt. ${CHAT_FILE_FALLBACKS}`,
     )
   }
   console.info('[mcp] image_file downloaded', {
@@ -321,7 +347,7 @@ async function storeImageFromFile(
     bytes: image.bytes.byteLength,
     contentType: image.contentType,
   })
-  return storeSniffedImage(new Uint8Array(image.bytes), 'image_file', ctx)
+  return sniffImage(new Uint8Array(image.bytes), field)
 }
 
 /** Base64 alphabet (standard or URL-safe), optional padding, after whitespace is stripped. */
@@ -331,12 +357,13 @@ const BASE64_PATTERN = /^[A-Za-z0-9+/_-]+={0,2}$/
 async function storeImageFromBase64(
   data: string,
   ctx: McpUserContext,
-): Promise<{ path: string } | ToolResult> {
+): Promise<StoredImage | ToolResult> {
   const payload = data.trim().replace(/^data:[^,]*;base64,/i, '').replace(/\s+/g, '')
   if (!BASE64_PATTERN.test(payload)) {
     return errorResult('image_base64 ist kein gültiges Base64.')
   }
-  return storeSniffedImage(new Uint8Array(Buffer.from(payload, 'base64')), 'image_base64', ctx)
+  const image = sniffImage(new Uint8Array(Buffer.from(payload, 'base64')), 'image_base64')
+  return 'sha256' in image ? storeLoadedImage(image, ctx) : image
 }
 
 /**
@@ -348,7 +375,7 @@ async function storeImageFromBase64(
 async function claimUploadedImage(
   uploadPath: string,
   ctx: McpUserContext,
-): Promise<{ path: string } | ToolResult> {
+): Promise<StoredImage | ToolResult> {
   const path = uploadPath.trim()
   const prefix = `${ctx.tenantId}/`
   const name = path.startsWith(prefix) ? path.slice(prefix.length) : ''
@@ -394,7 +421,7 @@ async function claimUploadedImage(
     )
   }
 
-  return { path }
+  return { path, sha256: sha256Hex(bytes) }
 }
 
 /** Fields every pin-creating tool shares: project, article and metadata. */
@@ -407,56 +434,42 @@ const pinBaseShape = {
 type PinBaseInput = z.infer<z.ZodObject<typeof pinBaseShape>>
 
 /**
- * The shared core of `create_pin` and `create_pin_from_chat_image`: insert a
- * pin for an image already stored in the tenant folder and attach the given
+ * The shared core of every pin-creating tool: insert a pin for an image already stored in the tenant folder and attach the given
  * metadata. Complete metadata (Titel, Beschreibung, Board) makes the pin
  * schedulable right away (`metadata_created`); otherwise it stays a `draft`.
  * Never triggers Gemini (ADR-0006).
  */
 async function insertPinForImage(
-  imagePath: string,
+  image: StoredImage,
   input: PinBaseInput,
   ctx: McpUserContext,
-): Promise<ToolResult> {
+): Promise<Pin> {
   const title = cleanText(input.title)
   const description = cleanText(input.description)
   const boardId = cleanText(input.board_id)
   const complete = missingMetadata({ title, description, board: boardId }).length === 0
 
-  let pin: Pin
-  try {
-    pin = await insertAgentPin(
-      {
-        tenant_id: ctx.tenantId,
-        blog_project_id: input.project_id,
-        blog_article_id: input.article_id ?? null,
-        image_path: imagePath,
-        media_type: 'image',
-        title,
-        description,
-        alt_text: cleanText(input.alt_text),
-        alternate_url: cleanText(input.link),
-        pinterest_board_id: boardId,
-        pinterest_board_name: cleanText(input.board_name),
-        synthetic_performer: input.synthetic_performer ?? false,
-        ai_modified: input.synthetic_performer ? true : input.ai_modified ?? true,
-        status: complete ? 'metadata_created' : 'draft',
-        ...provenance(ctx),
-      },
-      ctx.supabase,
-    )
-  } catch (err) {
-    // The unique index is the race-proof backstop when two create_pin calls
-    // claim the same upload_path at once (the pre-check can let both through).
-    if (err instanceof PinImagePathConflictError) {
-      return errorResult(
-        'upload_path wird bereits von einem Pin verwendet. Für einen weiteren Pin request_pin_upload erneut aufrufen.',
-      )
-    }
-    throw err
-  }
-
-  return jsonResult(pinToResult(pin, ctx))
+  return insertAgentPin(
+    {
+      tenant_id: ctx.tenantId,
+      blog_project_id: input.project_id,
+      blog_article_id: input.article_id ?? null,
+      image_path: image.path,
+      image_sha256: image.sha256,
+      media_type: 'image',
+      title,
+      description,
+      alt_text: cleanText(input.alt_text),
+      alternate_url: cleanText(input.link),
+      pinterest_board_id: boardId,
+      pinterest_board_name: cleanText(input.board_name),
+      synthetic_performer: input.synthetic_performer ?? false,
+      ai_modified: input.synthetic_performer ? true : input.ai_modified ?? true,
+      status: complete ? 'metadata_created' : 'draft',
+      ...provenance(ctx),
+    },
+    ctx.supabase,
+  )
 }
 
 /** The mutually exclusive image sources of `create_pin`. */
@@ -504,7 +517,19 @@ export const createPinTool = defineTool({
           ? await storeImageFromBase64(input.image_base64!, ctx)
           : await storeImageFromUrl(input.image_url!, ctx)
     if (!('path' in stored)) return stored
-    return insertPinForImage(stored.path, input, ctx)
+
+    try {
+      return jsonResult(pinToResult(await insertPinForImage(stored, input, ctx), ctx))
+    } catch (err) {
+      // The unique index is the race-proof backstop when two create_pin calls
+      // claim the same upload_path at once (the pre-check can let both through).
+      if (err instanceof PinImagePathConflictError) {
+        return errorResult(
+          'upload_path wird bereits von einem Pin verwendet. Für einen weiteren Pin request_pin_upload erneut aufrufen.',
+        )
+      }
+      throw err
+    }
   },
 })
 
@@ -520,16 +545,176 @@ export const createPinFromChatImageTool = defineTool({
   name: 'create_pin_from_chat_image',
   aiMetadataOffNote: AI_METADATA_OFF_NOTE,
   description:
-    `Legt einen Pin aus einem Bild an, das in diesem Chat hochgeladen oder erzeugt wurde (z. B. in ChatGPT). Nur für solche Chat-Bilder; für öffentliche URLs oder lokale Dateien create_pin verwenden. Das Feld image_file füllt der Client (ChatGPT) selbst mit der Datei: nie eine URL, einen Pfad oder eine ID erfinden oder von Hand eintragen. Erlaubt: ${SUPPORTED_IMAGE_LIST}, bis ca. 20 MB. Kommt die Datei nicht an, nennt der Fehler die Alternativen. Metadaten sind optional; sind Titel, Beschreibung und Board vollständig, wird der Pin planbar (metadata_created). Stößt nie die automatische Metadaten-Generierung (Gemini) an.`,
+    `Legt einen Pin aus einem Bild an, das in diesem Chat hochgeladen oder erzeugt wurde (z. B. in ChatGPT). Für mehrere Bilder create_pins_from_chat_images verwenden. Nur für solche Chat-Bilder; für öffentliche URLs oder lokale Dateien create_pin verwenden. Das Feld image_file füllt der Client (ChatGPT) selbst mit der Datei: nie eine URL, einen Pfad oder eine ID erfinden oder von Hand eintragen. Erlaubt: ${SUPPORTED_IMAGE_LIST}, bis ca. 20 MB. Kommt die Datei nicht an, nennt der Fehler die Alternativen. Metadaten sind optional; sind Titel, Beschreibung und Board vollständig, wird der Pin planbar (metadata_created). Stößt nie die automatische Metadaten-Generierung (Gemini) an.`,
   inputSchema: {
     image_file: lenientImageFileSchema,
     ...pinBaseShape,
   },
   meta: { 'openai/fileParams': ['image_file'] },
   handler: async ({ input, ctx }) => {
-    const stored = await storeImageFromFile(input.image_file, ctx)
-    if (!('path' in stored)) return stored
-    return insertPinForImage(stored.path, input, ctx)
+    const image = await loadChatImage(input.image_file, 'image_file', ctx)
+    if (!('sha256' in image)) return image
+    const pin = await insertPinForImage(await storeLoadedImage(image, ctx), input, ctx)
+    return jsonResult(pinToResult(pin, ctx))
+  },
+})
+
+/**
+ * The bulk file list, lenient like {@link lenientImageFileSchema}: a value that
+ * is no list becomes an empty one, malformed elements are salvaged one by one,
+ * and a list over the limit reaches the handler, which answers with a hint.
+ */
+const lenientImageFilesSchema = z
+  .array(imageFileSchema)
+  .max(MAX_BULK_IMAGES)
+  .describe(
+    'Die Bilder aus diesem Chat, in derselben Reihenfolge wie pins. Der Client (ChatGPT) füllt dieses Feld selbst. Nie eine URL, einen Pfad oder eine ID eintragen.',
+  )
+  .catch((ctx): ImageFileInput[] => {
+    if (!ctx) return undefined as unknown as ImageFileInput[]
+    return Array.isArray(ctx.input) ? ctx.input.map(salvageImageFile) : []
+  })
+
+/** The metadata of one pin in a bulk call: everything but the shared project. */
+const { project_id: projectIdSchema, ...bulkEntryShape } = pinBaseShape
+
+/** Outcome for one image of a bulk call. */
+type BulkOutcome =
+  | { result: 'created'; pin: Pin }
+  | { result: 'skipped'; pin: Pin; reason: string }
+  | { result: 'error'; reason: string }
+
+/** Images processed at once: a burst of 10 uploads drained the DB pool on 2026-11-16 (WEI-69). */
+const BULK_CONCURRENCY = 3
+
+/**
+ * Map `items` with at most `limit` running at once, results in input order.
+ * Items start in order, and `task` gets the promises of all earlier results.
+ */
+async function mapLimited<T, R>(
+  items: T[],
+  limit: number,
+  task: (item: T, index: number, earlier: ReadonlyArray<Promise<R>>) => Promise<R>,
+): Promise<R[]> {
+  const results: Promise<R>[] = []
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = task(items[index], index, results.slice(0, index))
+      await results[index]
+    }
+  }
+  await Promise.all(Array.from({ length: limit }, worker))
+  return Promise.all(results)
+}
+
+/**
+ * Create the pins of a bulk call, one outcome per image. A failure is an outcome
+ * and never stops the other images. An image whose content already backs a pin
+ * of the project is skipped, so the same batch can be sent again. Of two equal
+ * images in one call the earlier one wins, whichever download finishes first.
+ */
+function createBulkPins(
+  files: ImageFileInput[],
+  entries: PinBaseInput[],
+  ctx: McpUserContext,
+): Promise<BulkOutcome[]> {
+  const loads: Promise<LoadedImage | ToolResult>[] = []
+
+  /** The pin an equal, earlier image of this call ended up with, if any. */
+  async function pinOfEarlierTwin(
+    sha256: string,
+    earlier: ReadonlyArray<Promise<BulkOutcome>>,
+  ): Promise<Pin | null> {
+    for (const [index, outcome] of earlier.entries()) {
+      const image = await loads[index].catch(() => null)
+      if (!image || !('sha256' in image) || image.sha256 !== sha256) continue
+      const settled = await outcome
+      if (settled.result !== 'error') return settled.pin
+    }
+    return null
+  }
+
+  return mapLimited(files, BULK_CONCURRENCY, async (file, index, earlier): Promise<BulkOutcome> => {
+    const position = index + 1
+    try {
+      loads[index] = loadChatImage(file, `Bild ${position} in image_files`, ctx)
+      const image = await loads[index]
+      if (!('sha256' in image)) return { result: 'error', reason: image.content[0].text }
+
+      const entry = entries[index]
+      const existing =
+        (await pinOfEarlierTwin(image.sha256, earlier)) ??
+        (await findPinByImageHash(entry.project_id, image.sha256, ctx.supabase))
+      if (existing) {
+        return {
+          result: 'skipped',
+          pin: existing,
+          reason: `Dieses Bild hängt im Projekt schon am Pin ${existing.id}. Es wurde kein neuer Pin angelegt und der vorhandene nicht geändert.`,
+        }
+      }
+
+      const pin = await insertPinForImage(await storeLoadedImage(image, ctx), entry, ctx)
+      return { result: 'created', pin }
+    } catch (err) {
+      console.error('[mcp] bulk pin failed', { position, err })
+      return {
+        result: 'error',
+        reason:
+          'Der Pin konnte nicht gespeichert werden. project_id, article_id und Board prüfen und denselben Aufruf erneut schicken.',
+      }
+    }
+  })
+}
+
+/**
+ * `create_pins_from_chat_images` — create several pins from chat images in one
+ * call (WEI-207, ADR-0011). Image n belongs to entry n. Same metadata and status
+ * logic as `create_pin_from_chat_image`. Creates unscheduled pins only and is
+ * safe to repeat, so it runs without the dry-run default of other bulk tools.
+ */
+export const createPinsFromChatImagesTool = defineTool({
+  name: 'create_pins_from_chat_images',
+  aiMetadataOffNote: AI_METADATA_OFF_NOTE,
+  description:
+    `Legt mehrere Pins auf einmal aus Bildern an, die in diesem Chat hochgeladen oder erzeugt wurden (z. B. in ChatGPT). Höchstens ${MAX_BULK_IMAGES} Bilder pro Aufruf, mehr auf mehrere Aufrufe aufteilen. Zuordnung nach Reihenfolge: Bild 1 in image_files gehört zu Eintrag 1 in pins, beide Listen müssen gleich lang sein. Das Feld image_files füllt der Client (ChatGPT) selbst: nie eine URL, einen Pfad oder eine ID erfinden oder von Hand eintragen. Erlaubt: ${SUPPORTED_IMAGE_LIST}, bis ca. 20 MB pro Bild. Das Ergebnis kommt pro Bild: created (angelegt), skipped (dieselbe Datei hängt im Projekt schon an einem Pin) oder error mit Grund. Nach Fehlern denselben Aufruf einfach wiederholen, schon angelegte Bilder werden übersprungen. Absichtliche Doppel: create_pin_from_chat_image. Sind Titel, Beschreibung und Board vollständig, wird ein Pin planbar (metadata_created), sonst bleibt er draft. Plant nie einen Termin und stößt nie die automatische Metadaten-Generierung (Gemini) an.`,
+  inputSchema: {
+    project_id: projectIdSchema,
+    image_files: lenientImageFilesSchema,
+    pins: z
+      .array(z.object(bulkEntryShape))
+      .describe('Metadaten, genau ein Eintrag je Bild in derselben Reihenfolge wie image_files.'),
+  },
+  meta: { 'openai/fileParams': ['image_files'] },
+  handler: async ({ input, ctx }) => {
+    const files = input.image_files
+    if (files.length === 0) {
+      return errorResult(
+        `Der Client hat die Dateien nicht übergeben: image_files muss eine Liste von Datei-Objekten sein, die ChatGPT selbst füllt. Keine URL oder ID selbst eintragen. ${CHAT_FILE_FALLBACKS}`,
+      )
+    }
+    if (files.length > MAX_BULK_IMAGES) {
+      return errorResult(
+        `Höchstens ${MAX_BULK_IMAGES} Bilder pro Aufruf, es kamen ${files.length}. Es wurde nichts angelegt. Bitte auf mehrere Aufrufe aufteilen.`,
+      )
+    }
+    if (files.length !== input.pins.length) {
+      return errorResult(
+        `Es kamen ${files.length} Bilder, aber ${input.pins.length} Einträge in pins. Es wurde nichts angelegt. Jedes Bild braucht genau einen Eintrag in derselben Reihenfolge.`,
+      )
+    }
+
+    const entries = input.pins.map((pin) => ({ ...pin, project_id: input.project_id }))
+    const outcomes = await createBulkPins(files, entries, ctx)
+
+    return jsonResult({
+      results: outcomes.map((outcome, index) => ({
+        position: index + 1,
+        ...outcome,
+        ...('pin' in outcome ? { pin: pinToResult(outcome.pin, ctx) } : {}),
+      })),
+    })
   },
 })
 

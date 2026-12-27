@@ -8,17 +8,24 @@
  */
 
 /** Tools whose image arguments are worth recording. */
-const IMAGE_TOOLS = new Set(['create_pin', 'create_pin_from_chat_image', 'request_pin_upload'])
+const IMAGE_TOOLS = new Set([
+  'create_pin',
+  'create_pin_from_chat_image',
+  'create_pins_from_chat_images',
+  'request_pin_upload',
+])
 
-const IMAGE_SOURCES = ['image_url', 'upload_path', 'image_file', 'image_base64'] as const
+const IMAGE_SOURCES = ['image_url', 'upload_path', 'image_file', 'image_files', 'image_base64'] as const
 
 const PREVIEW_LENGTH = 32
+/** List elements described per call; the full length is always recorded. */
+const MAX_LIST_ITEMS = 10
 const USER_AGENT_LENGTH = 120
 
 type ValueShape =
   | { type: 'absent' | 'null' | 'boolean' | 'number' }
   | { type: 'string'; length: number; preview: string }
-  | { type: 'array'; length: number; first?: ValueShape }
+  | { type: 'array'; length: number; items: ValueShape[] }
   | {
       type: 'object'
       keys: string[]
@@ -31,6 +38,8 @@ export interface ImageIntakeRecord {
   paramKeys: string[]
   argKeys: string[]
   sources: Record<(typeof IMAGE_SOURCES)[number], ValueShape>
+  /** Metadata entries of a bulk call, null when there is no list. */
+  pinCount: number | null
   metaKeys: string[]
   metaFileParams: ValueShape
   hostUserAgent: string | null
@@ -52,7 +61,7 @@ function describeValue(value: unknown): ValueShape {
     return {
       type: 'array',
       length: value.length,
-      ...(value.length > 0 ? { first: describeValue(value[0]) } : {}),
+      items: value.slice(0, MAX_LIST_ITEMS).map(describeValue),
     }
   }
   if (isRecord(value)) {
@@ -101,8 +110,10 @@ export function describeImageIntake(body: unknown): ImageIntakeRecord[] {
         image_url: describeValue(args.image_url),
         upload_path: describeValue(args.upload_path),
         image_file: describeValue(args.image_file),
+        image_files: describeValue(args.image_files),
         image_base64: describeValue(args.image_base64),
       },
+      pinCount: Array.isArray(args.pins) ? args.pins.length : null,
       metaKeys: Object.keys(meta),
       metaFileParams: describeValue(meta['openai/fileParams']),
       hostUserAgent:

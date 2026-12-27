@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { handleMcpRequest } from '../handler'
@@ -56,6 +57,8 @@ interface FakeObject {
 function fakeSupabase(
   opts: {
     existingPin?: Record<string, unknown>
+    /** Pin rows already in the table, found by the duplicate lookup (image_sha256). */
+    storedPins?: Array<Record<string, unknown>>
     /** Objects in the pin-images bucket, keyed by storage path. */
     objects?: Record<string, FakeObject>
     /** Image paths already referenced by a pin. */
@@ -75,6 +78,7 @@ function fakeSupabase(
     removed: [],
   }
   const objects = { ...(opts.objects ?? {}) }
+  const storedPins = [...(opts.storedPins ?? [])]
 
   const from = () => {
     const state: {
@@ -82,7 +86,9 @@ function fakeSupabase(
       payload: Record<string, unknown>
       id: unknown
       imagePath: string | null
-    } = { op: null, payload: {}, id: undefined, imagePath: null }
+      filters: Array<(row: Record<string, unknown>) => boolean>
+      byHash: boolean
+    } = { op: null, payload: {}, id: undefined, imagePath: null, filters: [], byHash: false }
     const builder: Record<string, unknown> = {
       insert(value: Record<string, unknown>) {
         state.op = 'insert'
@@ -99,8 +105,15 @@ function fakeSupabase(
       eq(col: string, value: unknown) {
         if (col === 'image_path') state.imagePath = value as string
         else state.id = value
+        if (col === 'image_sha256') state.byHash = true
+        state.filters.push((row) => row[col] === value)
         return builder
       },
+      neq(col: string, value: unknown) {
+        state.filters.push((row) => row[col] !== value)
+        return builder
+      },
+      order: () => builder,
       limit: () => builder,
       single: () => builder,
       then(resolve: (value: { data: unknown; error: unknown }) => unknown) {
@@ -109,7 +122,11 @@ function fakeSupabase(
           if (opts.insertError) {
             return Promise.resolve({ data: null, error: opts.insertError }).then(resolve)
           }
-          data = { id: 'pin-new', ...state.payload }
+          const nth = calls.inserts.indexOf(state.payload) + 1
+          data = { id: nth === 1 ? 'pin-new' : `pin-new-${nth}`, ...state.payload }
+          storedPins.push(data as Record<string, unknown>)
+        } else if (state.byHash) {
+          data = storedPins.filter((row) => state.filters.every((matches) => matches(row)))
         } else if (state.imagePath !== null) {
           data = (opts.usedImagePaths ?? []).includes(state.imagePath)
             ? [{ id: 'pin-existing' }]
@@ -264,6 +281,7 @@ const WRITE_TOOLS = [
   'request_pin_upload',
   'create_pin',
   'create_pin_from_chat_image',
+  'create_pins_from_chat_images',
   'set_pin_metadata',
   'update_pin',
 ]
@@ -303,6 +321,9 @@ describe('create_pin', () => {
     expect(inserted.source).toBe('mcp')
     expect(inserted.oauth_client_id).toBe('client-abc')
     expect(inserted.tenant_id).toBe('tenant-1')
+    expect(inserted.image_sha256).toBe(
+      createHash('sha256').update(magicBytesFor('image/png', 1024)).digest('hex'),
+    )
     expect(payload.id).toBe('pin-new')
   })
 
@@ -473,6 +494,9 @@ describe('create_pin with upload_path', () => {
     expect(calls.uploads).toHaveLength(0)
     const inserted = calls.inserts[0]
     expect(inserted.image_path).toBe(PATH)
+    expect(inserted.image_sha256).toBe(
+      createHash('sha256').update(magicBytesFor('image/png')).digest('hex'),
+    )
     expect(inserted.media_type).toBe('image')
     expect(inserted.status).toBe('metadata_created')
     expect(inserted.source).toBe('mcp')
@@ -926,6 +950,314 @@ describe('create_pin_from_chat_image', () => {
     expect(text).toContain('image_file')
     expect(calls.uploads).toHaveLength(0)
     expect(calls.inserts).toHaveLength(0)
+  })
+})
+
+describe('create_pins_from_chat_images', () => {
+  const TOOL = 'create_pins_from_chat_images'
+
+  /** A chat file as ChatGPT hydrates it; `name` keys the fake download. */
+  function chatFile(name: string) {
+    return { download_url: `https://files.oaiusercontent.com/${name}?sig=x`, file_id: name }
+  }
+
+  /** PNG bytes that differ per `content`, so each content is its own file. */
+  function pngBytes(content: string): ArrayBuffer {
+    const bytes = magicBytesFor('image/png', 64)
+    bytes.set(new TextEncoder().encode(content), 16)
+    return bytes.buffer as ArrayBuffer
+  }
+
+  /**
+   * Serves chat files by name. Content defaults to the name, `contents` maps
+   * several names to the same bytes, and names in `failing` fail to download.
+   */
+  function chatDownloads(
+    opts: { contents?: Record<string, string>; failing?: Set<string>; delays?: Record<string, number> } = {},
+  ) {
+    const state = { active: 0, peak: 0, fetched: [] as string[] }
+    const fetchRemoteImage = async (url: string) => {
+      const name = new URL(url).pathname.slice(1)
+      state.fetched.push(name)
+      state.active++
+      state.peak = Math.max(state.peak, state.active)
+      await new Promise((resolve) => setTimeout(resolve, opts.delays?.[name] ?? 1))
+      state.active--
+      if (opts.failing?.has(name)) throw new Error('HTTP 403')
+      return {
+        contentType: 'application/octet-stream',
+        bytes: pngBytes(opts.contents?.[name] ?? name),
+      }
+    }
+    return { fetchRemoteImage, state }
+  }
+
+  it('pairs image and entry by position and applies the status rule per pin', async () => {
+    const { client, calls } = fakeSupabase()
+    // The first image is the slowest, so completion order differs from input order.
+    const { fetchRemoteImage } = chatDownloads({ delays: { a: 30 } })
+    const ctx = userContext({ supabase: client, fetchRemoteImage })
+
+    const { result, payload } = await callTool(ctx, TOOL, {
+      project_id: 'p1',
+      image_files: [chatFile('a'), chatFile('b')],
+      pins: [
+        { title: 'Pin A', description: 'D', board_id: 'b1', board_name: 'Board', link: 'https://blog.test/a' },
+        { title: 'Pin B', article_id: 'art-1' },
+      ],
+    })
+
+    expect(result.isError).toBeFalsy()
+    expect(payload.results.map((r: any) => [r.position, r.result, r.pin.title, r.pin.status])).toEqual([
+      [1, 'created', 'Pin A', 'metadata_created'],
+      [2, 'created', 'Pin B', 'draft'],
+    ])
+    const sha256 = (name: string) =>
+      createHash('sha256').update(new Uint8Array(pngBytes(name))).digest('hex')
+    const rows = Object.fromEntries(calls.inserts.map((row) => [row.title, row]))
+    expect(rows['Pin A']).toMatchObject({
+      tenant_id: 'tenant-1',
+      blog_project_id: 'p1',
+      image_sha256: sha256('a'),
+      alternate_url: 'https://blog.test/a',
+      source: 'mcp',
+      oauth_client_id: 'client-abc',
+    })
+    expect(rows['Pin B']).toMatchObject({ image_sha256: sha256('b'), blog_article_id: 'art-1' })
+    for (const row of calls.inserts) expect(row).not.toHaveProperty('scheduled_at')
+  })
+
+  it('publishes image_files as a required file array with fileParams meta', async () => {
+    const tools = (await listTools(userContext())) as Array<{
+      name: string
+      _meta?: Record<string, unknown>
+      inputSchema?: { required?: string[]; properties?: Record<string, any> }
+    }>
+    const tool = tools.find((t) => t.name === TOOL)
+    expect(tool?._meta?.['openai/fileParams']).toEqual(['image_files'])
+    expect(tool?.inputSchema?.required).toEqual(
+      expect.arrayContaining(['project_id', 'image_files', 'pins']),
+    )
+    const files = tool?.inputSchema?.properties?.image_files
+    expect(files).not.toHaveProperty('default')
+    expect(files.type).toBe('array')
+    expect(files.maxItems).toBe(10)
+    expect(files.items.type).toBe('object')
+    expect(files.items.additionalProperties).toBe(false)
+    expect(files.items.required).toEqual(['download_url', 'file_id'])
+  })
+
+  it.each([
+    ['more images than entries', 2, 1],
+    ['more entries than images', 1, 2],
+  ])('creates nothing with %s', async (_label, images, entries) => {
+    const { client, calls } = fakeSupabase()
+    const { fetchRemoteImage, state } = chatDownloads()
+    const { result, text } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      {
+        project_id: 'p1',
+        image_files: Array.from({ length: images }, (_, i) => chatFile(`f${i}`)),
+        pins: Array.from({ length: entries }, (_, i) => ({ title: `T${i}` })),
+      },
+    )
+    expect(result.isError).toBe(true)
+    expect(text).toContain(`${images} Bild`)
+    expect(text).toContain(`${entries} Eintr`)
+    expect(state.fetched).toHaveLength(0)
+    expect(calls.inserts).toHaveLength(0)
+  })
+
+  it('refuses more than 10 images and asks to split the call', async () => {
+    const { client, calls } = fakeSupabase()
+    const { fetchRemoteImage, state } = chatDownloads()
+    const { result, text } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      {
+        project_id: 'p1',
+        image_files: Array.from({ length: 11 }, (_, i) => chatFile(`f${i}`)),
+        pins: Array.from({ length: 11 }, (_, i) => ({ title: `T${i}` })),
+      },
+    )
+    expect(result.isError).toBe(true)
+    expect(text).toContain('Höchstens 10')
+    expect(text).toContain('mehrere Aufrufe')
+    expect(text).not.toContain('Input validation error')
+    expect(state.fetched).toHaveLength(0)
+    expect(calls.inserts).toHaveLength(0)
+  })
+
+  it.each([
+    ['a string', 'chat_upload'],
+    ['an empty list', []],
+    ['no value', undefined],
+  ])('explains missing files and names fallbacks for %s', async (_label, value) => {
+    const { result, text } = await callTool(userContext(), TOOL, {
+      project_id: 'p1',
+      pins: [{ title: 'T' }],
+      ...(value === undefined ? {} : { image_files: value }),
+    })
+    expect(result.isError).toBe(true)
+    expect(text).toContain('Client hat die Dateien nicht übergeben')
+    expect(text).toContain('request_pin_upload')
+    expect(text).not.toContain('Input validation error')
+  })
+
+  /** `count` images named f1..fn with matching entries T1..Tn. */
+  function batch(count: number) {
+    const names = Array.from({ length: count }, (_, i) => `f${i + 1}`)
+    return {
+      project_id: 'p1',
+      image_files: names.map(chatFile),
+      pins: names.map((_, i) => ({ title: `T${i + 1}` })),
+    }
+  }
+
+  it('creates the good images and reports each failed one with its reason', async () => {
+    const { client, calls } = fakeSupabase()
+    const { fetchRemoteImage } = chatDownloads({ failing: new Set(['f2']) })
+    const args = batch(4)
+    ;(args.image_files as unknown[])[2] = 'chat_upload'
+
+    const { result, payload } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      args,
+    )
+
+    expect(result.isError).toBeFalsy()
+    expect(payload.results.map((r: any) => r.result)).toEqual([
+      'created',
+      'error',
+      'error',
+      'created',
+    ])
+    expect(payload.results[1].reason).toContain('abgelaufen')
+    expect(payload.results[2].reason).toContain('nicht übergeben')
+    expect(payload.results[3].pin.title).toBe('T4')
+    expect(calls.inserts.map((row) => row.title).sort()).toEqual(['T1', 'T4'])
+  })
+
+  it('reports a database failure per image without leaking its message', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { client } = fakeSupabase({
+      insertError: { code: '23503', message: 'violates foreign key constraint "secret_fk"' },
+    })
+    const { fetchRemoteImage } = chatDownloads()
+    const { payload, text } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      batch(2),
+    )
+    expect(payload.results.map((r: any) => r.result)).toEqual(['error', 'error'])
+    expect(payload.results[0].reason).toContain('nicht gespeichert')
+    expect(text).not.toContain('secret_fk')
+    expect(consoleError).toHaveBeenCalledTimes(2)
+    consoleError.mockRestore()
+  })
+
+  it('processes at most 3 images at a time', async () => {
+    const { client, calls } = fakeSupabase()
+    const { fetchRemoteImage, state } = chatDownloads()
+    await callTool(userContext({ supabase: client, fetchRemoteImage }), TOOL, batch(10))
+    expect(calls.inserts).toHaveLength(10)
+    expect(state.peak).toBe(3)
+  })
+
+  it('skips an image that already backs a pin in the project and reports that pin', async () => {
+    const image_sha256 = createHash('sha256').update(new Uint8Array(pngBytes('f1'))).digest('hex')
+    const { client, calls } = fakeSupabase({
+      storedPins: [
+        { id: 'pin-old', blog_project_id: 'p1', image_sha256, status: 'published', title: 'Alt' },
+      ],
+    })
+    const { fetchRemoteImage } = chatDownloads()
+    const { result, payload } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      batch(2),
+    )
+    expect(result.isError).toBeFalsy()
+    expect(payload.results.map((r: any) => r.result)).toEqual(['skipped', 'created'])
+    expect(payload.results[0].pin).toMatchObject({ id: 'pin-old', title: 'Alt', status: 'published' })
+    expect(payload.results[0].reason).toContain('pin-old')
+    expect(calls.uploads).toHaveLength(1)
+    expect(calls.inserts.map((row) => row.title)).toEqual(['T2'])
+  })
+
+  it.each([
+    ['a deleted pin', { blog_project_id: 'p1', status: 'deleted' }],
+    ['a pin of another project', { blog_project_id: 'p2', status: 'draft' }],
+    ['a pin without a hash', { blog_project_id: 'p1', status: 'draft', image_sha256: null }],
+  ])('does not count %s as a duplicate', async (_label, row) => {
+    const image_sha256 = createHash('sha256').update(new Uint8Array(pngBytes('f1'))).digest('hex')
+    const { client } = fakeSupabase({ storedPins: [{ id: 'pin-old', image_sha256, ...row }] })
+    const { fetchRemoteImage } = chatDownloads()
+    const { payload } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      batch(1),
+    )
+    expect(payload.results[0].result).toBe('created')
+  })
+
+  it('creates two equal images of one call once, for the earlier entry', async () => {
+    const { client, calls } = fakeSupabase()
+    // The earlier image arrives last, and still wins.
+    const { fetchRemoteImage } = chatDownloads({
+      contents: { f1: 'same', f3: 'same' },
+      delays: { f1: 30 },
+    })
+    const { payload } = await callTool(
+      userContext({ supabase: client, fetchRemoteImage }),
+      TOOL,
+      batch(3),
+    )
+    expect(payload.results.map((r: any) => r.result)).toEqual(['created', 'created', 'skipped'])
+    expect(payload.results[2].pin.id).toBe(payload.results[0].pin.id)
+    expect(calls.inserts.map((row) => row.title).sort()).toEqual(['T1', 'T2'])
+  })
+
+  it('creates only the missing pins when the same batch is sent again after a partial failure', async () => {
+    const { client, calls } = fakeSupabase()
+    const failing = new Set(['f2'])
+    const { fetchRemoteImage } = chatDownloads({ failing })
+    const ctx = userContext({ supabase: client, fetchRemoteImage })
+
+    const first = await callTool(ctx, TOOL, batch(3))
+    expect(first.payload.results.map((r: any) => r.result)).toEqual(['created', 'error', 'created'])
+
+    failing.clear()
+    const second = await callTool(ctx, TOOL, batch(3))
+    expect(second.payload.results.map((r: any) => r.result)).toEqual([
+      'skipped',
+      'created',
+      'skipped',
+    ])
+    expect(calls.inserts.map((row) => row.title).sort()).toEqual(['T1', 'T2', 'T3'])
+  })
+
+  it('recognises an image stored by the single tools, which never refuse duplicates', async () => {
+    const { client, calls } = fakeSupabase()
+    const { fetchRemoteImage } = chatDownloads()
+    const ctx = userContext({ supabase: client, fetchRemoteImage })
+    const single = { project_id: 'p1', image_file: chatFile('f1') }
+
+    for (let i = 0; i < 2; i++) {
+      const { result } = await callTool(ctx, 'create_pin_from_chat_image', single)
+      expect(result.isError).toBeFalsy()
+    }
+    const inline = await callTool(ctx, 'create_pin', {
+      project_id: 'p1',
+      image_base64: Buffer.from(pngBytes('f2')).toString('base64'),
+    })
+    expect(inline.result.isError).toBeFalsy()
+    expect(calls.inserts).toHaveLength(3)
+
+    const { payload } = await callTool(ctx, TOOL, batch(2))
+    expect(payload.results.map((r: any) => r.result)).toEqual(['skipped', 'skipped'])
   })
 })
 

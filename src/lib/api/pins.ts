@@ -572,6 +572,28 @@ export async function isPinImagePathUsed(
   return (data ?? []).length > 0
 }
 
+/**
+ * The oldest pin of a project, except deleted ones, whose image has this content
+ * hash, or null. Pins without a hash (UI uploads, pins older than migration
+ * 00046) are never found.
+ */
+export async function findPinByImageHash(
+  projectId: string,
+  sha256: string,
+  client: SupabaseClient
+): Promise<Pin | null> {
+  const { data, error } = await client
+    .from('pins')
+    .select('*')
+    .eq('blog_project_id', projectId)
+    .eq('image_sha256', sha256)
+    .neq('status', 'deleted')
+    .order('created_at', { ascending: true })
+    .limit(1)
+  if (error) throw error
+  return data?.[0] ?? null
+}
+
 /** Provenance stamped on every pin a Connected Agent writes (ADR-0006). */
 export interface PinProvenance {
   source: 'mcp'
@@ -584,6 +606,8 @@ export interface AgentPinInsert extends PinProvenance {
   blog_project_id: string
   blog_article_id?: string | null
   image_path: string
+  /** Hex SHA-256 of the image content, for duplicate detection (ADR-0011). */
+  image_sha256: string
   media_type?: 'image' | 'video'
   pinterest_board_id?: string | null
   pinterest_board_name?: string | null
