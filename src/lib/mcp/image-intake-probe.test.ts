@@ -63,6 +63,45 @@ describe('describeImageIntake', () => {
     })
   })
 
+  it('records every file of create_pins_from_chat_images, without signed URLs or metadata', () => {
+    const [record] = describeImageIntake(
+      toolCall('create_pins_from_chat_images', {
+        project_id: 'p1',
+        image_files: [
+          { download_url: 'https://files.oaiusercontent.com/a?sig=SECRET', file_id: 'a' },
+          'chat_upload',
+        ],
+        pins: [{ title: 'Geheimer Titel' }, { title: 'Noch einer' }, {}],
+      }),
+    )
+    expect(record.tool).toBe('create_pins_from_chat_images')
+    expect(record.sources.image_files).toEqual({
+      type: 'array',
+      length: 2,
+      items: [
+        {
+          type: 'object',
+          keys: ['download_url', 'file_id'],
+          download_url: { type: 'string', length: 45, preview: 'https://files.oaiusercontent.com' },
+        },
+        { type: 'string', length: 11, preview: 'chat_upload' },
+      ],
+    })
+    expect(record.pinCount).toBe(3)
+    const logged = JSON.stringify(record)
+    expect(logged).not.toContain('SECRET')
+    expect(logged).not.toContain('Geheimer Titel')
+  })
+
+  it('caps the recorded files of an oversized list', () => {
+    const [record] = describeImageIntake(
+      toolCall('create_pins_from_chat_images', { image_files: Array(500).fill('chat_upload') }),
+    )
+    const files = record.sources.image_files as { length: number; items: unknown[] }
+    expect(files.length).toBe(500)
+    expect(files.items).toHaveLength(10)
+  })
+
   it('records a call with no file and which host sent it', () => {
     const [record] = describeImageIntake(
       toolCall(

@@ -66,6 +66,7 @@ erDiagram
         text pinterest_board_id
         text pinterest_board_name
         text image_path "NOT NULL, Storage path"
+        text image_sha256 "SHA-256 of the file, set by MCP writes only"
         text title
         text description
         text alt_text
@@ -232,11 +233,12 @@ Scraped blog posts. Soft-delete via `archived_at`. Unique constraint on `(blog_p
 
 ### pins
 
-Pinterest pins. `image_path` references `pin-images` storage bucket. `previous_status` tracks the state before the current one for error recovery. The status CHECK constraint allows 10 values, but the app only uses 7 — see [Pin Status Workflow](#pin-status-workflow). `blog_article_id` is nullable since migration 00017 (a pin no longer has to belong to an article); the FK still cascades on delete.
+Pinterest pins. `image_path` references `pin-images` storage bucket. `previous_status` tracks the state before the current one for error recovery. The status CHECK constraint allows 10 values, but the app only uses 7 — see [Pin Status Workflow](#pin-status-workflow). `blog_article_id` is nullable since migration 00017 (a pin no longer has to belong to an article); the FK still cascades on delete. `image_sha256` (00046, ADR-0011) lets `create_pins_from_chat_images` skip duplicates; it is NULL for UI uploads and older pins.
 
 | Index | Columns | Type |
 |---|---|---|
 | `pins_pkey` | `id` | PRIMARY KEY |
+| `pins_project_image_sha256_idx` | `blog_project_id, image_sha256` (WHERE `image_sha256 IS NOT NULL`) | btree, not unique |
 | `idx_pins_tenant_id` | `tenant_id` | btree |
 | `idx_pins_blog_project_id` | `blog_project_id` | btree |
 | `idx_pins_blog_article_id` | `blog_article_id` | btree |

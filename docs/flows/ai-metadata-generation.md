@@ -8,7 +8,7 @@ Generate pin titles, descriptions, and alt text using Gemini 2.5 Flash with visi
 
 ## Account setting: AI metadata on / off
 
-Users switch automatic AI metadata generation for their whole account in `/settings` (ADR-0009). Stored in `tenant_settings.ai_metadata_enabled` (migration `00042_tenant_settings.sql`); no row means on. When off, the user writes titles and descriptions himself or lets a Connected Agent fill them in via MCP (`create_pin`, `create_pin_from_chat_image`, `set_pin_metadata`). No Gemini costs arise.
+Users switch automatic AI metadata generation for their whole account in `/settings` (ADR-0009). Stored in `tenant_settings.ai_metadata_enabled` (migration `00042_tenant_settings.sql`); no row means on. When off, the user writes titles and descriptions himself or lets a Connected Agent fill them in via MCP (`create_pin`, `create_pin_from_chat_image`, `create_pins_from_chat_images`, `set_pin_metadata`). No Gemini costs arise.
 
 ```mermaid
 flowchart TD

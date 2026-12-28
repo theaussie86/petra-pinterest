@@ -43,6 +43,12 @@ Account-wide switch "KI-Metadaten automatisch erzeugen (Gemini)", set by the use
 
 _Avoid_: Metadaten-Generierung for what a Connected Agent writes itself; that is just setting metadata.
 
+## Entwurf
+
+A pin that exists but has no date yet. Covers two statuses: `draft` (title, description or board still missing) and `metadata_created` (all three present, ready to be scheduled). A Connected Agent creates Entwürfe; a pin gets a date only after the user approves it.
+
+Note: the UI still labels only the status `draft` as "Entwurf".
+
 ## Connected Agent
 
 An AI client (Claude, ChatGPT, Codex) that a user has granted access to Pinfinity via OAuth consent. Always acts on behalf of exactly that user and sees only what that user sees. The user can revoke it at any time. UI label: "Verbundene Agenten".

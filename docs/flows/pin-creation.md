@@ -74,9 +74,10 @@ Pins are created with `status: 'draft'` by default. The `tenant_id` is added by 
 
 ## Via MCP (Connected Agent)
 
-A Connected Agent creates pins with the MCP tools `create_pin` and
-`create_pin_from_chat_image` (`src/lib/mcp/tools/pins-write.ts`, ADR-0007).
-Both share one core and never trigger Gemini (ADR-0006): the pin is
+A Connected Agent creates pins with the MCP tools `create_pin`,
+`create_pin_from_chat_image` and `create_pins_from_chat_images`
+(`src/lib/mcp/tools/pins-write.ts`, ADR-0007, ADR-0011).
+All share one core and never trigger Gemini (ADR-0006): the pin is
 `metadata_created` when Titel, Beschreibung and Board are given, else `draft`.
 `create_pin` takes the image from exactly one of three sources:
 
@@ -107,9 +108,23 @@ short-lived `download_url` and detects the image type from the magic bytes
 object (e.g. the string `"chat_upload"`, seen in the probe log), the tool
 answers with an error that names the fallbacks instead of the SDK's validation
 message. Whether ChatGPT fills the field for generated images and on mobile is
-unverified. Each `create_pin`, `create_pin_from_chat_image` and
-`request_pin_upload` call logs `[mcp] image_intake` with the raw argument shapes,
+unverified. Each `create_pin`, `create_pin_from_chat_image`,
+`create_pins_from_chat_images` and `request_pin_upload` call logs `[mcp] image_intake` with the raw argument shapes,
 before validation and without signed URLs.
+
+Several chat images go through **`create_pins_from_chat_images`** (ADR-0011):
+`project_id` once, the files as `image_files`, the metadata as `pins`.
+
+- Image n belongs to entry n. Lists of different length, or more than 10 images,
+  are refused and nothing is created.
+- At most 3 images are processed at once.
+- The result comes per image: `created`, `skipped` or `error` with a reason. A
+  failed image does not stop the others.
+- `skipped` means the same file (SHA-256, `pins.image_sha256`) already backs a
+  pin of the project that is not `deleted`, or appeared earlier in the call. The
+  existing pin is reported, so the same call can be repeated after a failure.
+- `create_pin` and `create_pin_from_chat_image` store the hash too but never
+  refuse a duplicate. UI uploads and pins older than migration 00046 have no hash.
 
 The decision tree for agents lives in one text
 (`src/lib/mcp/image-upload-guide.ts`), served as resource
@@ -137,5 +152,5 @@ code interpreter has no network and cannot use this path.
 | `src/lib/api/pins.ts` | `uploadPinMedia`, `createPins` functions |
 | `src/lib/hooks/use-pins.ts` | `useCreatePins` mutation hook |
 | `src/types/pins.ts` | `Pin`, `PinInsert` type definitions |
-| `src/lib/mcp/tools/pins-write.ts` | MCP `request_pin_upload`, `create_pin`, `create_pin_from_chat_image` |
+| `src/lib/mcp/tools/pins-write.ts` | MCP `request_pin_upload`, `create_pin`, `create_pin_from_chat_image`, `create_pins_from_chat_images` |
 | `src/lib/mcp/image-upload-guide.ts` | Image upload guide (resource, tool text, server instructions) |

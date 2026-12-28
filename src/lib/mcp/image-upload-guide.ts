@@ -1,5 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
-import { MAX_BASE64_HINT, SUPPORTED_IMAGE_LIST } from './image-limits'
+import { MAX_BASE64_HINT, MAX_BULK_IMAGES, SUPPORTED_IMAGE_LIST } from './image-limits'
 
 /** URI of the static image upload guide resource. */
 export const IMAGE_UPLOAD_GUIDE_URI = 'pinfinity://guides/bild-upload'
@@ -26,7 +26,7 @@ Bilder jeder Herkunft sind erwünscht: im Chat hochgeladen, in ChatGPT oder eine
 ## Welcher Weg?
 
 1. Bild liegt im ChatGPT-Chat (hochgeladen oder dort erzeugt)
-   -> \`create_pin_from_chat_image\`. Das Feld \`image_file\` füllt der Client selbst. Nie eine URL, einen Pfad oder eine ID erfinden.
+   -> ein Bild: \`create_pin_from_chat_image\`, mehrere: \`create_pins_from_chat_images\`. Die Felder \`image_file\` und \`image_files\` füllt der Client selbst. Nie eine URL, einen Pfad oder eine ID erfinden.
 2. Bild hat eine öffentliche HTTPS-URL
    -> \`create_pin\` mit \`image_url\`.
 3. Agent mit Shell und Netz, Bild als lokale Datei
@@ -36,6 +36,16 @@ Bilder jeder Herkunft sind erwünscht: im Chat hochgeladen, in ChatGPT oder eine
 
 Pro \`create_pin\`-Aufruf genau eine Bildquelle angeben.
 
+## Mehrere Chat-Bilder auf einmal
+
+\`create_pins_from_chat_images\` legt pro Bild einen Pin im selben Projekt an:
+
+- Zuordnung nach Reihenfolge: Bild 1 in \`image_files\` gehört zu Eintrag 1 in \`pins\`. Beide Listen sind gleich lang, sonst wird nichts angelegt.
+- Höchstens ${MAX_BULK_IMAGES} Bilder pro Aufruf. Mehr auf mehrere Aufrufe aufteilen.
+- Das Ergebnis kommt pro Bild: \`created\` (angelegt), \`skipped\` (dieselbe Datei hängt im Projekt schon an einem Pin) oder \`error\` mit Grund.
+- Nach Fehlern denselben Aufruf wiederholen. Schon angelegte Bilder werden übersprungen.
+- Geplant wird dabei nichts. Einen Termin gibt es erst mit \`schedule_pins\`, nachdem die Nutzerin Bilder und Texte freigegeben hat.
+
 ## Formate und Größen
 
 - Erlaubt: ${SUPPORTED_IMAGE_LIST}.
@@ -44,7 +54,7 @@ Pro \`create_pin\`-Aufruf genau eine Bildquelle angeben.
 
 ## Wenn die Chat-Datei nicht ankommt
 
-Meldet \`create_pin_from_chat_image\`, dass der Client die Datei nicht übergeben hat (z. B. kam nur der Text "chat_upload" an), oder ist der Download-Link abgelaufen:
+Meldet \`create_pin_from_chat_image\` oder \`create_pins_from_chat_images\`, dass der Client die Datei nicht übergeben hat (z. B. kam nur der Text "chat_upload" an), oder ist der Download-Link abgelaufen:
 
 - Einmal erneut aufrufen, damit der Client einen frischen Link setzt.
 - Hat das Bild eine öffentliche HTTPS-URL: \`create_pin\` mit \`image_url\`.
@@ -65,12 +75,13 @@ export const IMAGE_UPLOAD_GUIDE_MARKDOWN = imageUploadGuideMarkdown(true)
 /** Short server instructions: points at the guide and carries the decision tree. */
 const SERVER_INSTRUCTIONS_BASE = `Pins mit Bildern jeder Herkunft anlegen. Bildwege (Details: Ressource ${IMAGE_UPLOAD_GUIDE_URI} oder Tool get_image_upload_guide):
 - Bild im ChatGPT-Chat (hochgeladen oder erzeugt): create_pin_from_chat_image, image_file füllt der Client, nie selbst eintragen.
+- Mehrere Chat-Bilder: create_pins_from_chat_images, höchstens ${MAX_BULK_IMAGES} pro Aufruf, Bild 1 gehört zu Eintrag 1 in pins.
 - Öffentliche HTTPS-URL: create_pin mit image_url.
 - Lokale Datei, Agent mit Shell: request_pin_upload, PUT, dann create_pin mit upload_path. Kleines Bild programmatisch: create_pin mit image_base64.`
 
 const INSTRUCTIONS_METADATA_AI_ON = `Metadaten (Titel, Beschreibung, Alt-Text) schreibst du selbst und trägst sie mit create_pin oder set_pin_metadata ein. generate_metadata (KI-Generierung durch Pinfinity, Gemini) nur auf ausdrücklichen Wunsch der Nutzerin und nie für Pins, deren Metadaten du gerade selbst geschrieben hast.`
 
-const INSTRUCTIONS_METADATA_AI_OFF = `Metadaten schreibst du selbst, eine automatische Generierung gibt es nicht: KI-Metadaten sind für dieses Konto ausgeschaltet. Titel, Beschreibung und Alt-Text trägst du mit create_pin, create_pin_from_chat_image oder set_pin_metadata ein.`
+const INSTRUCTIONS_METADATA_AI_OFF = `Metadaten schreibst du selbst, eine automatische Generierung gibt es nicht: KI-Metadaten sind für dieses Konto ausgeschaltet. Titel, Beschreibung und Alt-Text trägst du mit create_pin, create_pin_from_chat_image, create_pins_from_chat_images oder set_pin_metadata ein.`
 
 /** Server instructions for an account; the metadata part follows the AI metadata setting (ADR-0009). */
 export function serverInstructions(aiMetadataEnabled = true): string {

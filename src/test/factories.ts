@@ -36,6 +36,7 @@ export function buildPin(overrides: Partial<Pin> = {}): Pin {
     pinterest_pin_url: null,
     source: 'ui',
     oauth_client_id: null,
+    image_sha256: null,
     created_at: '2025-01-01T00:00:00Z',
     updated_at: '2025-01-01T00:00:00Z',
     ...overrides,

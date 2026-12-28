@@ -52,6 +52,8 @@ export interface Pin {
   source: 'ui' | 'mcp'
   /** OAuth client_id of the Connected Agent that wrote it, null for UI writes. */
   oauth_client_id: string | null
+  /** Hex SHA-256 of the image file, null for UI uploads and older pins (ADR-0011). */
+  image_sha256: string | null
   created_at: string
   updated_at: string
 }

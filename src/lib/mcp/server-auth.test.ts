@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 vi.mock('@/lib/server/supabase', () => ({ getSupabaseServiceClient: () => ({}) }))
 vi.mock('@/lib/server/publish-sync', () => ({ reconcilePublishJobs: vi.fn() }))
 
-import { createSupabaseAuthenticate } from './server-auth'
+import { createSupabaseAuthenticate, fetchRemoteImage } from './server-auth'
 import { createTenantContextCache } from './tenant-context-cache'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
@@ -154,5 +154,22 @@ describe('createSupabaseAuthenticate — tenant context cache', () => {
     const result = await authenticate('nope')
 
     expect(result).toBeNull()
+  })
+})
+
+describe('fetchRemoteImage', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('gives up on a hanging download after the timeout', async () => {
+    vi.stubGlobal(
+      'fetch',
+      (_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal!.addEventListener('abort', () => reject(init.signal!.reason))
+        }),
+    )
+    await expect(fetchRemoteImage('https://files.test/a.png', 10)).rejects.toMatchObject({
+      name: 'TimeoutError',
+    })
   })
 })

@@ -253,6 +253,7 @@ describe('handleMcpRequest — image upload guide', () => {
     expect(result.capabilities.resources).toBeDefined()
     expect(result.instructions).toContain(IMAGE_UPLOAD_GUIDE_URI)
     expect(result.instructions).toContain('create_pin_from_chat_image')
+    expect(result.instructions).toContain('create_pins_from_chat_images')
     expect(result.instructions).toContain('get_image_upload_guide')
   })
 
@@ -283,6 +284,8 @@ describe('handleMcpRequest — image upload guide', () => {
   it('names every image route and the supported formats from the code', () => {
     for (const term of [
       'create_pin_from_chat_image',
+      'create_pins_from_chat_images',
+      'Höchstens 10',
       'image_url',
       'request_pin_upload',
       'upload_path',
@@ -330,7 +333,7 @@ describe('handleMcpRequest — AI metadata account setting (ADR-0009)', () => {
   it('hides generate_metadata when the setting is off, other write tools stay', async () => {
     const names = (await listTools(userContext({ aiMetadataEnabled: false }))).map((t) => t.name)
     expect(names).not.toContain('generate_metadata')
-    expect(names).toEqual(expect.arrayContaining(['create_pin', 'create_pin_from_chat_image', 'set_pin_metadata']))
+    expect(names).toEqual(expect.arrayContaining(['create_pin', 'create_pin_from_chat_image', 'create_pins_from_chat_images', 'set_pin_metadata']))
   })
 
   it('refuses a call to generate_metadata when the setting is off', async () => {
@@ -343,7 +346,7 @@ describe('handleMcpRequest — AI metadata account setting (ADR-0009)', () => {
 
   it('tells the agent to write metadata itself in the pin write tools when off', async () => {
     const tools = await listTools(userContext({ aiMetadataEnabled: false }))
-    for (const name of ['create_pin', 'create_pin_from_chat_image', 'set_pin_metadata']) {
+    for (const name of ['create_pin', 'create_pin_from_chat_image', 'create_pins_from_chat_images', 'set_pin_metadata']) {
       const tool = tools.find((t) => t.name === name)
       expect(tool?.description).toContain('eine automatische Generierung gibt es nicht')
     }
@@ -351,7 +354,7 @@ describe('handleMcpRequest — AI metadata account setting (ADR-0009)', () => {
 
   it('keeps the pin write tool descriptions without the note when on', async () => {
     const tools = await listTools(userContext())
-    for (const name of ['create_pin', 'create_pin_from_chat_image', 'set_pin_metadata']) {
+    for (const name of ['create_pin', 'create_pin_from_chat_image', 'create_pins_from_chat_images', 'set_pin_metadata']) {
       const tool = tools.find((t) => t.name === name)
       expect(tool?.description).not.toContain('eine automatische Generierung gibt es nicht')
     }
